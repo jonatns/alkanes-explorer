@@ -1,0 +1,255 @@
+import initSqlJs, { Database as SqlJsDatabase } from "sql.js";
+import { readFileSync, writeFileSync, existsSync, mkdirSync } from "fs";
+import { dirname } from "path";
+
+const DB_PATH = process.env.DATABASE_PATH || "./data/indexer.db";
+
+let sqlite: SqlJsDatabase | null = null;
+
+async function getDb(): Promise<SqlJsDatabase> {
+  if (sqlite) return sqlite;
+
+  const SQL = await initSqlJs();
+
+  // Ensure directory exists
+  const dir = dirname(DB_PATH);
+  if (!existsSync(dir)) {
+    mkdirSync(dir, { recursive: true });
+  }
+
+  // Load existing database or create new one
+  if (existsSync(DB_PATH)) {
+    const buffer = readFileSync(DB_PATH);
+    sqlite = new SQL.Database(buffer);
+  } else {
+    sqlite = new SQL.Database();
+  }
+
+  // Initialize tables
+  sqlite.run(`
+    CREATE TABLE IF NOT EXISTS contracts (
+      block INTEGER NOT NULL,
+      tx INTEGER NOT NULL,
+      name TEXT,
+      symbol TEXT,
+      deployed_at TEXT DEFAULT CURRENT_TIMESTAMP,
+      deployer TEXT,
+      status TEXT DEFAULT 'active',
+      PRIMARY KEY (block, tx)
+    );
+
+    CREATE TABLE IF NOT EXISTS transactions (
+      txid TEXT PRIMARY KEY,
+      block_height INTEGER,
+      timestamp TEXT DEFAULT CURRENT_TIMESTAMP,
+      contract_block INTEGER,
+      contract_tx INTEGER,
+      opcode INTEGER,
+      status TEXT,
+      vout INTEGER,
+      data TEXT
+    );
+
+    CREATE TABLE IF NOT EXISTS indexer_state (
+      key TEXT PRIMARY KEY,
+      value TEXT
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_tx_contract ON transactions(contract_block, contract_tx);
+    CREATE INDEX IF NOT EXISTS idx_tx_height ON transactions(block_height);
+  `);
+
+  return sqlite;
+}
+
+function saveDb() {
+  if (sqlite) {
+    const data = sqlite.export();
+    const buffer = Buffer.from(data);
+    writeFileSync(DB_PATH, buffer);
+  }
+}
+
+// Auto-save every 10 seconds
+setInterval(saveDb, 10000);
+
+export const db = {
+  async upsertContract(contract: {
+    block: number;
+    tx: number;
+    name?: string;
+    symbol?: string;
+    deployer?: string;
+    status?: string;
+  }) {
+    const sqlite = await getDb();
+    sqlite.run(
+      `INSERT INTO contracts (block, tx, name, symbol, deployer, status)
+       VALUES (?, ?, ?, ?, ?, ?)
+       ON CONFLICT(block, tx) DO UPDATE SET
+         name = COALESCE(excluded.name, name),
+         symbol = COALESCE(excluded.symbol, symbol),
+         status = COALESCE(excluded.status, status)`,
+      [
+        contract.block,
+        contract.tx,
+        contract.name || null,
+        contract.symbol || null,
+        contract.deployer || null,
+        contract.status || "active",
+      ]
+    );
+    saveDb();
+  },
+
+  async getContracts(limit = 100, offset = 0) {
+    const sqlite = await getDb();
+    const result = sqlite.exec(`
+      SELECT c.block, c.tx, c.name, c.symbol, c.status, c.deployed_at,
+             (SELECT COUNT(*) FROM transactions t WHERE t.contract_block = c.block AND t.contract_tx = c.tx) as tx_count
+      FROM contracts c
+      ORDER BY c.block ASC, c.tx ASC
+      LIMIT ${limit} OFFSET ${offset}
+    `);
+    
+    if (!result[0]) return [];
+    
+    return result[0].values.map((row) => ({
+      block: row[0] as number,
+      tx: row[1] as number,
+      name: row[2] as string | null,
+      symbol: row[3] as string | null,
+      status: row[4] as string,
+      deployed_at: row[5] as string,
+      tx_count: row[6] as number,
+    }));
+  },
+
+  async getContract(block: number, tx: number) {
+    const sqlite = await getDb();
+    const result = sqlite.exec(`
+      SELECT c.block, c.tx, c.name, c.symbol, c.status, c.deployed_at,
+             (SELECT COUNT(*) FROM transactions t WHERE t.contract_block = c.block AND t.contract_tx = c.tx) as tx_count
+      FROM contracts c
+      WHERE c.block = ${block} AND c.tx = ${tx}
+    `);
+    
+    if (!result[0] || !result[0].values[0]) return null;
+    
+    const row = result[0].values[0];
+    return {
+      block: row[0] as number,
+      tx: row[1] as number,
+      name: row[2] as string | null,
+      symbol: row[3] as string | null,
+      status: row[4] as string,
+      deployed_at: row[5] as string,
+      tx_count: row[6] as number,
+    };
+  },
+
+  async insertTransaction(tx: {
+    txid: string;
+    blockHeight?: number;
+    contractBlock: number;
+    contractTx: number;
+    opcode?: number | null;
+    status: string;
+    vout?: number;
+    data?: string;
+  }) {
+    const sqlite = await getDb();
+    sqlite.run(
+      `INSERT OR REPLACE INTO transactions 
+       (txid, block_height, contract_block, contract_tx, opcode, status, vout, data)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      [
+        tx.txid,
+        tx.blockHeight || null,
+        tx.contractBlock,
+        tx.contractTx,
+        tx.opcode ?? null,
+        tx.status,
+        tx.vout || null,
+        tx.data || null,
+      ]
+    );
+    saveDb();
+  },
+
+  async getTransactions(contractBlock?: number, contractTx?: number, limit = 50, offset = 0) {
+    const sqlite = await getDb();
+    
+    let query = `SELECT * FROM transactions`;
+    if (contractBlock !== undefined && contractTx !== undefined) {
+      query += ` WHERE contract_block = ${contractBlock} AND contract_tx = ${contractTx}`;
+    }
+    query += ` ORDER BY block_height DESC LIMIT ${limit} OFFSET ${offset}`;
+    
+    const result = sqlite.exec(query);
+    
+    if (!result[0]) return [];
+    
+    const columns = result[0].columns;
+    return result[0].values.map((row) => {
+      const obj: Record<string, unknown> = {};
+      columns.forEach((col, i) => {
+        obj[col] = row[i];
+      });
+      return obj;
+    });
+  },
+
+  async getTransaction(txid: string) {
+    const sqlite = await getDb();
+    const result = sqlite.exec(`SELECT * FROM transactions WHERE txid = '${txid}'`);
+    
+    if (!result[0] || !result[0].values[0]) return null;
+    
+    const columns = result[0].columns;
+    const row = result[0].values[0];
+    const obj: Record<string, unknown> = {};
+    columns.forEach((col, i) => {
+      obj[col] = row[i];
+    });
+    return obj;
+  },
+
+  async getLastIndexedHeight(): Promise<number> {
+    const sqlite = await getDb();
+    const result = sqlite.exec("SELECT value FROM indexer_state WHERE key = 'last_height'");
+    
+    if (!result[0] || !result[0].values[0]) return 0;
+    return parseInt(result[0].values[0][0] as string) || 0;
+  },
+
+  async setLastIndexedHeight(height: number) {
+    const sqlite = await getDb();
+    sqlite.run(
+      `INSERT OR REPLACE INTO indexer_state (key, value) VALUES ('last_height', ?)`,
+      [height.toString()]
+    );
+    saveDb();
+  },
+
+  async getStats() {
+    const sqlite = await getDb();
+    const contracts = sqlite.exec("SELECT COUNT(*) FROM contracts");
+    const transactions = sqlite.exec("SELECT COUNT(*) FROM transactions");
+    const lastHeight = await this.getLastIndexedHeight();
+
+    return {
+      contracts: contracts[0]?.values[0]?.[0] as number || 0,
+      transactions: transactions[0]?.values[0]?.[0] as number || 0,
+      lastHeight,
+    };
+  },
+
+  close() {
+    saveDb();
+    if (sqlite) {
+      sqlite.close();
+      sqlite = null;
+    }
+  },
+};

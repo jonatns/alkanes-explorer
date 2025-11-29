@@ -1,0 +1,46 @@
+version: "3.8"
+
+services:
+  web:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    ports:
+      - "${EXPLORER_PORT:-3000}:3000"
+    environment:
+      - ALKANES_RPC_URL=${ALKANES_RPC_URL:-http://rockshrew:18888}
+      - ALKANES_RPC_USER=${ALKANES_RPC_USER:-user}
+      - ALKANES_RPC_PASSWORD=${ALKANES_RPC_PASSWORD:-password}
+      - INDEXER_API_URL=http://indexer:4001
+    depends_on:
+      - indexer
+    networks:
+      - alkanes
+    restart: unless-stopped
+
+  indexer:
+    build:
+      context: .
+      dockerfile: Dockerfile.indexer
+    ports:
+      - "${INDEXER_PORT:-4001}:4001"
+    environment:
+      - ALKANES_RPC_URL=${ALKANES_RPC_URL:-http://rockshrew:18888}
+      - ALKANES_RPC_USER=${ALKANES_RPC_USER:-user}
+      - ALKANES_RPC_PASSWORD=${ALKANES_RPC_PASSWORD:-password}
+      - DATABASE_PATH=/data/indexer.db
+      - API_PORT=4001
+      - POLL_INTERVAL=5000
+    volumes:
+      - indexer_data:/data
+    networks:
+      - alkanes
+    restart: unless-stopped
+
+volumes:
+  indexer_data:
+
+networks:
+  alkanes:
+    external: true
+    name: ${ALKANES_NETWORK:-alkanes_default}

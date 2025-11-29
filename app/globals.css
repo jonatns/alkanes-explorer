@@ -1,0 +1,52 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root {
+  --bg: #0a0a0f;
+  --surface: #12121a;
+  --border: #2a2a3a;
+  --text: #e0e0e0;
+  --text-dim: #888;
+  --accent: #f7931a;
+}
+
+body {
+  background: var(--bg);
+  color: var(--text);
+  font-family: 'JetBrains Mono', ui-monospace, monospace;
+}
+
+@layer components {
+  .card {
+    @apply bg-[#12121a] border border-[#2a2a3a] rounded-xl p-6;
+  }
+  
+  .btn {
+    @apply px-4 py-2 bg-bitcoin text-black font-semibold rounded-lg 
+           hover:bg-bitcoin-dark transition-colors disabled:opacity-50;
+  }
+  
+  .btn-secondary {
+    @apply px-4 py-2 bg-[#2a2a3a] text-white font-semibold rounded-lg 
+           hover:bg-[#3a3a4a] transition-colors;
+  }
+  
+  .input {
+    @apply w-full px-4 py-3 bg-[#1a1a24] border border-[#2a2a3a] rounded-lg
+           text-white placeholder-gray-500 focus:outline-none focus:border-bitcoin;
+  }
+  
+  .badge {
+    @apply inline-flex items-center px-2 py-1 rounded text-xs font-medium;
+  }
+  
+  .badge-success {
+    @apply bg-green-500/20 text-green-400;
+  }
+  
+  .badge-error {
+    @apply bg-red-500/20 text-red-400;
+  }
+}
+
