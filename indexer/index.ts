@@ -42,7 +42,35 @@ let discoveringContracts = false;
 let sleepTimer: NodeJS.Timeout | null = null;
 
 async function getBlockCount(): Promise<number> {
-  return rpcCall("btc_getblockcount", []);
+  const btcHeightPromise = rpcCall<number>("btc_getblockcount", []);
+
+  // Try to get metashrew height to avoid indexing ahead or out of sync
+  const metashrewHeightPromise = (async () => {
+    try {
+      const result = await rpcCall("metashrew_height", [], 1);
+      const height =
+        typeof result === "string"
+          ? result.startsWith("0x")
+            ? parseInt(result, 16)
+            : parseInt(result, 10)
+          : Number(result);
+      return isNaN(height) ? Infinity : height;
+    } catch (e) {
+      // If metashrew check fails, ignore (assume Infinity) to fallback to btc height
+      return Infinity;
+    }
+  })();
+
+  const [btcHeight, metashrewHeight] = await Promise.all([
+    btcHeightPromise,
+    metashrewHeightPromise,
+  ]);
+
+  // Use the lower of the two heights to ensure:
+  // 1. We don't ask Metashrew for blocks it hasn't indexed (wait for Metashrew)
+  // 2. We don't ask Bitcoind for blocks it doesn't have (wait for Bitcoind)
+  //    (This fixes the "Block height out of range" error when Metashrew reports count > height)
+  return Math.min(btcHeight, metashrewHeight);
 }
 
 async function getBlockHash(height: number): Promise<string> {
@@ -131,13 +159,14 @@ async function indexBlock(height: number): Promise<number> {
     }[] = [];
 
     chunk.forEach((txid) => {
-      [3, 4].forEach((vout) => {
+      // Scan vouts 0-10 to be safe (protostones can be on various outputs)
+      for (let vout = 0; vout <= 10; vout++) {
         traceRequests.push({
           txid,
           vout,
           id: `${txid}-${vout}`,
         });
-      });
+      }
     });
 
     if (traceRequests.length === 0) continue;
@@ -156,6 +185,15 @@ async function indexBlock(height: number): Promise<number> {
       // Execute batch request
       const results = await rpcCallBatch<TraceEvent[]>(batchParams);
 
+      // Debug: log first few results to see what we're getting
+      if (height === 347 || results.some((r) => r && r.length > 0)) {
+        console.log(
+          `[DEBUG] Block ${height}: Got ${results.length} results, non-empty: ${
+            results.filter((r) => r && r.length > 0).length
+          }`
+        );
+      }
+
       // Process results
       for (let j = 0; j < results.length; j++) {
         if (!running) break;
@@ -164,6 +202,10 @@ async function indexBlock(height: number): Promise<number> {
         const req = traceRequests[j];
 
         if (trace && trace.length > 0) {
+          console.log(
+            `[DEBUG] Trace found for ${req.txid}:${req.vout}`,
+            JSON.stringify(trace, null, 2)
+          );
           // Extract contract info from trace
           const invokeEvent = trace.find((e) => e.event === "invoke");
           const returnEvent = trace.find((e) => e.event === "return");
@@ -172,13 +214,40 @@ async function indexBlock(height: number): Promise<number> {
             const context = (invokeEvent.data as any)?.context;
             const myself = context?.myself;
             const inputs = context?.inputs || [];
-            const returnData = returnEvent?.data as any;
+              const returnData = returnEvent?.data as any;
+              const revertEvent = trace.find((e) => e.event === "revert");
 
-            if (myself) {
-              const contractBlock = parseInt(myself.block, 16);
-              const contractTx = parseInt(myself.tx, 16);
-              const opcode = inputs[0] ? parseInt(inputs[0], 16) : null;
-              const status = returnData?.status === 0 ? "success" : "error";
+              console.log(`[DEBUG] processing myself:`, myself);
+              if (returnEvent) {
+                console.log(`[DEBUG] returnData:`, JSON.stringify(returnData, null, 2));
+              }
+
+              if (myself) {
+                const contractBlock = parseInt(myself.block, 16);
+                const contractTx = parseInt(myself.tx, 16);
+                const opcode = inputs[0] ? parseInt(inputs[0], 16) : null;
+                
+                const isDeployment =
+                  (opcode === 1 && contractBlock === 2) ||
+                  (opcode === 3 && contractBlock === 4) ||
+                  (opcode === 6 && contractBlock === 2);
+
+                let status = "error";
+                if (returnEvent) {
+                  // If return event exists, it's success unless status is explicitly non-zero
+                  if (returnData?.status === undefined || returnData?.status === 0 || returnData?.status === "0" || returnData?.status === "success") {
+                    status = "success";
+                  }
+                  console.log(`[DEBUG] Status determined from returnEvent: ${status} (raw: ${returnData?.status})`);
+                } else if (revertEvent) {
+                  status = "error";
+                  console.log(`[DEBUG] Status determined from revertEvent: error`);
+                } else if (isDeployment && opcode === 1) {
+                   // Special case for simple deployments that might not have a return event?
+                   // But usually they should.
+                   status = "success"; 
+                   console.log(`[DEBUG] Status determined from deployment: success`);
+                }
 
               // Determine contract type and factory relationship
               const { contractType, factoryBlock, factoryTx } =
@@ -191,13 +260,9 @@ async function indexBlock(height: number): Promise<number> {
 
               // Determine contract status
               let contractStatus = "active";
-              const isDeployment =
-                (opcode === 1 && contractBlock === 2) ||
-                (opcode === 3 && contractBlock === 4) ||
-                (opcode === 6 && contractBlock === 2);
 
               if (isDeployment) {
-                contractStatus = status === "success" ? "active" : "error";
+                contractStatus = "active";
               }
 
               await db.insertTransaction({
@@ -236,6 +301,7 @@ async function indexBlock(height: number): Promise<number> {
       }
     } catch (error) {
       console.error(`Error processing batch for block ${height}:`, error);
+      throw error; // Re-throw to ensure block is not marked as complete
     }
   }
 
@@ -249,6 +315,8 @@ async function runIndexer() {
 
   // Get last indexed height from DB
   lastIndexedHeight = await db.getLastIndexedHeight();
+
+  console.log(`   [DEBUG] Last indexed height: ${lastIndexedHeight}`);
   if (
     (!lastIndexedHeight || lastIndexedHeight < START_BLOCK - 1) &&
     START_BLOCK > 0
@@ -276,14 +344,22 @@ async function runIndexer() {
           height <= currentHeight && running;
           height++
         ) {
+          if (height % 10 === 0 || height === currentHeight) {
+            process.stdout.write(
+              `\r   Processing block ${height}/${currentHeight}`
+            );
+          }
+
           const indexed = await indexBlock(height);
           if (indexed > 0) {
+            process.stdout.write("\n"); // Newline to clear the progress line
             console.log(`   Block ${height}: ${indexed} transactions`);
             forceDiscovery = true;
           }
           await db.setLastIndexedHeight(height);
           lastIndexedHeight = height;
         }
+        process.stdout.write("\n"); // Clear progress line at the end
       }
     } catch (error) {
       console.error("Indexer error:", error);
@@ -294,7 +370,7 @@ async function runIndexer() {
   }
 
   console.log("🛑 Indexer stopped");
-  db.close();
+  // Note: db.close() is called in handleSignal() to ensure it runs even on force exit
 }
 
 function sleep(ms: number): Promise<void> {
@@ -329,16 +405,15 @@ async function discoverContracts() {
       const chunkCount = Math.min(CONCURRENCY, DISCOVERY_MAX_TX - txBase + 1);
       const txs = Array.from({ length: chunkCount }, (_, i) => txBase + i);
 
-      const results = await Promise.all(
-        txs.map(async (tx) => {
-          if (!running) return { type: "empty", tx };
-          try {
-            const target = {
-              block: block.toString(),
-              tx: tx.toString(),
-            };
-
-            const result = await rpcCall<SimulateResult>("alkanes_simulate", [
+      try {
+        const batchParams = txs.map((tx) => {
+          const target = {
+            block: block.toString(),
+            tx: tx.toString(),
+          };
+          return {
+            method: "alkanes_simulate",
+            params: [
               {
                 alkanes: [],
                 transaction: "0x",
@@ -351,54 +426,48 @@ async function discoverContracts() {
                 refundPointer: 0,
                 vout: 0,
               },
-            ]);
+            ],
+            id: tx, // Use tx index as ID
+          };
+        });
 
-            const errorMessage = result?.execution?.error ?? "";
-            if (missingBytecode(errorMessage)) {
-              return { type: "empty", tx };
-            }
+        const results = await rpcCallBatch<SimulateResult>(batchParams);
 
-            // Determine contract type for discovered contracts
-            let contractType = "unknown";
-            if (block === 2) contractType = "contract";
-            if (block === 4) contractType = "factory";
+        // Process results
+        for (let i = 0; i < results.length; i++) {
+          if (!running) break;
 
-            // Since discovery uses simulate with empty inputs, we can't fully determine clones vs contracts here
-            // But we can assume based on block.
-            // We rely on transaction indexing to correct it later if it's a clone.
+          const result = results[i];
+          const tx = txs[i]; // Map back to tx index
 
-            return {
-              type: "found",
-              tx,
-              data: {
-                block,
-                tx,
-                status:
-                  result?.status === undefined || result?.status === 0
-                    ? "active"
-                    : "error",
-                contractType,
-              },
-            };
-          } catch {
-            return { type: "empty", tx };
+          if (!result) {
+            consecutiveEmpty++;
+            continue;
           }
-        })
-      );
 
-      if (!running) break;
+          const errorMessage = result?.execution?.error ?? "";
+          if (missingBytecode(errorMessage)) {
+            consecutiveEmpty++;
+            continue;
+          }
 
-      // Process results in order to maintain logic and update DB
-      for (const res of results) {
-        if (res.type === "found" && res.data) {
-          consecutiveEmpty = 0;
-          await db.upsertContract(res.data);
+          // Determine contract type for discovered contracts
+          let contractType = "unknown";
+          if (block === 2) contractType = "contract";
+          if (block === 4) contractType = "factory";
+
+          await db.upsertContract({
+            block,
+            tx,
+            status: "active",
+            contractType,
+          });
           discovered++;
-        } else {
-          consecutiveEmpty++;
+          consecutiveEmpty = 0;
         }
-        // If we hit the limit within the chunk, we still technically processed the others in parallel,
-        // but we can stop the outer loop for next chunk
+      } catch (error) {
+        console.error("Batch discovery error:", error);
+        consecutiveEmpty += chunkCount; // Assume whole chunk failed/empty to avoid infinite loops on error
       }
     }
   }
@@ -447,6 +516,14 @@ function handleSignal(signal: string) {
   running = false;
   cancelSleep();
   stopApi();
+
+  // Save DB immediately on signal (don't wait for indexer loop to finish)
+  try {
+    db.close();
+    console.log("💾 Database saved");
+  } catch (e) {
+    console.error("Failed to save database:", e);
+  }
 
   // Force exit if it hangs for more than 5s
   setTimeout(() => {

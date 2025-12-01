@@ -155,10 +155,20 @@ app.post("/api/simulate", async (req, res) => {
 app.get("/api/trace", async (req, res) => {
   try {
     const txid = req.query.txid as string | undefined;
-    const vout = parseInt((req.query.vout as string) || "3", 10);
+    let vout = req.query.vout ? parseInt(req.query.vout as string, 10) : undefined;
 
     if (!txid) {
       return res.status(400).json({ success: false, error: "Missing txid" });
+    }
+
+    // If vout is not provided, try to find it in the DB
+    if (vout === undefined) {
+      const tx = await db.getTransaction(txid);
+      if (tx && typeof tx.vout === "number") {
+        vout = tx.vout;
+      } else {
+        vout = 3; // Default fallback
+      }
     }
 
     const reversed = Buffer.from(txid, "hex").reverse().toString("hex");

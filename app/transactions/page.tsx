@@ -44,7 +44,7 @@ export default async function TransactionsPage() {
                   <tr key={tx.txid} className="table-row">
                     <td className="px-6 py-4">
                       <Link
-                        href={`/trace?txid=${tx.txid}`}
+                        href={`/trace?txid=${tx.txid}&vout=${tx.vout ?? 3}`}
                         className="flex items-center gap-2 text-alkane-400 hover:text-alkane-300 transition-colors"
                       >
                         <span className="font-mono text-sm">

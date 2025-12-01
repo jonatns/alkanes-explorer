@@ -1,14 +1,13 @@
 import initSqlJs, { Database as SqlJsDatabase } from "sql.js";
-import { readFileSync, writeFileSync, existsSync, mkdirSync } from "fs";
+import { readFileSync, writeFileSync, existsSync, mkdirSync, statSync } from "fs";
 import { dirname } from "path";
 
 const DB_PATH = process.env.DATABASE_PATH || "./data/indexer.db";
 
 let sqlite: SqlJsDatabase | null = null;
+let lastLoadedTime = 0;
 
 async function getDb(): Promise<SqlJsDatabase> {
-  if (sqlite) return sqlite;
-
   const SQL = await initSqlJs();
 
   // Ensure directory exists
@@ -17,61 +16,85 @@ async function getDb(): Promise<SqlJsDatabase> {
     mkdirSync(dir, { recursive: true });
   }
 
-  // Load existing database or create new one
+  let shouldReload = false;
   if (existsSync(DB_PATH)) {
-    const buffer = readFileSync(DB_PATH);
-    sqlite = new SQL.Database(buffer);
-  } else {
-    sqlite = new SQL.Database();
+    const stats = statSync(DB_PATH);
+    if (stats.mtimeMs > lastLoadedTime) {
+      shouldReload = true;
+    }
   }
 
-  // Initialize tables
-  sqlite.run(`
-    CREATE TABLE IF NOT EXISTS contracts (
-      block INTEGER NOT NULL,
-      tx INTEGER NOT NULL,
-      name TEXT,
-      symbol TEXT,
-      deployed_at TEXT DEFAULT CURRENT_TIMESTAMP,
-      deployer TEXT,
-      status TEXT DEFAULT 'active',
-      contract_type TEXT DEFAULT 'unknown',
-      factory_block INTEGER,
-      factory_tx INTEGER,
-      PRIMARY KEY (block, tx)
-    );
+  if (!sqlite || shouldReload) {
+    if (existsSync(DB_PATH)) {
+      const buffer = readFileSync(DB_PATH);
+      const stats = statSync(DB_PATH);
+      lastLoadedTime = stats.mtimeMs;
+      
+      if (sqlite) {
+        sqlite.close();
+      }
+      sqlite = new SQL.Database(buffer);
+    } else {
+      if (!sqlite) {
+        sqlite = new SQL.Database();
+      }
+    }
 
-    CREATE TABLE IF NOT EXISTS transactions (
-      txid TEXT PRIMARY KEY,
-      block_height INTEGER,
-      timestamp TEXT DEFAULT CURRENT_TIMESTAMP,
-      contract_block INTEGER,
-      contract_tx INTEGER,
-      opcode INTEGER,
-      status TEXT,
-      vout INTEGER,
-      data TEXT
-    );
+    // Initialize tables
+    sqlite.run(`
+      CREATE TABLE IF NOT EXISTS contracts (
+        block INTEGER NOT NULL,
+        tx INTEGER NOT NULL,
+        name TEXT,
+        symbol TEXT,
+        deployed_at TEXT DEFAULT CURRENT_TIMESTAMP,
+        deployer TEXT,
+        status TEXT DEFAULT 'active',
+        contract_type TEXT DEFAULT 'unknown',
+        factory_block INTEGER,
+        factory_tx INTEGER,
+        PRIMARY KEY (block, tx)
+      );
 
-    CREATE TABLE IF NOT EXISTS indexer_state (
-      key TEXT PRIMARY KEY,
-      value TEXT
-    );
+      CREATE TABLE IF NOT EXISTS transactions (
+        txid TEXT,
+        block_height INTEGER,
+        timestamp TEXT DEFAULT CURRENT_TIMESTAMP,
+        contract_block INTEGER,
+        contract_tx INTEGER,
+        opcode INTEGER,
+        status TEXT,
+        vout INTEGER,
+        data TEXT,
+        PRIMARY KEY (txid, vout)
+      );
 
-    CREATE INDEX IF NOT EXISTS idx_tx_contract ON transactions(contract_block, contract_tx);
-    CREATE INDEX IF NOT EXISTS idx_tx_height ON transactions(block_height);
-    CREATE INDEX IF NOT EXISTS idx_contract_type ON contracts(contract_type);
-    CREATE INDEX IF NOT EXISTS idx_factory ON contracts(factory_block, factory_tx);
-  `);
+      CREATE TABLE IF NOT EXISTS indexer_state (
+        key TEXT PRIMARY KEY,
+        value TEXT
+      );
 
-  return sqlite;
+      CREATE INDEX IF NOT EXISTS idx_tx_contract ON transactions(contract_block, contract_tx);
+      CREATE INDEX IF NOT EXISTS idx_tx_height ON transactions(block_height);
+      CREATE INDEX IF NOT EXISTS idx_contract_type ON contracts(contract_type);
+      CREATE INDEX IF NOT EXISTS idx_factory ON contracts(factory_block, factory_tx);
+    `);
+  }
+
+  return sqlite!;
 }
 
 function saveDb() {
-  if (sqlite) {
+  if (!sqlite) return; // DB not initialized yet, nothing to save
+  try {
     const data = sqlite.export();
     const buffer = Buffer.from(data);
     writeFileSync(DB_PATH, buffer);
+    // Update lastLoadedTime so we don't reload our own changes immediately
+    const stats = statSync(DB_PATH);
+    lastLoadedTime = stats.mtimeMs;
+  } catch (e) {
+    console.error("Error saving database:", e);
   }
 }
 
@@ -303,8 +326,9 @@ export const db = {
 
   async getTransaction(txid: string) {
     const sqlite = await getDb();
+    // Prefer success status if multiple exist
     const result = sqlite.exec(
-      `SELECT * FROM transactions WHERE txid = '${txid}'`
+      `SELECT * FROM transactions WHERE txid = '${txid}' ORDER BY status DESC LIMIT 1`
     );
 
     if (!result[0] || !result[0].values[0]) return null;
@@ -351,11 +375,11 @@ export const db = {
   },
 
   close() {
+    // Idempotent - safe to call multiple times
+    if (!sqlite) return;
     saveDb();
     clearInterval(autoSaveTimer);
-    if (sqlite) {
-      sqlite.close();
-      sqlite = null;
-    }
+    sqlite.close();
+    sqlite = null;
   },
 };

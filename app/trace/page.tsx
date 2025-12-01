@@ -82,6 +82,8 @@ function TraceContent() {
         return "text-alkane-400";
       case "log":
         return "text-amber-400";
+      case "revert":
+        return "text-rose-400";
       default:
         return "text-text-dim";
     }
@@ -99,6 +101,8 @@ function TraceContent() {
         return "bg-alkane-500/10";
       case "log":
         return "bg-amber-500/10";
+      case "revert":
+        return "bg-rose-500/10";
       default:
         return "bg-surface-overlay";
     }
@@ -167,7 +171,12 @@ function TraceContent() {
             {trace.map((event, index) => (
               <div
                 key={index}
-                className="border border-border rounded-xl overflow-hidden hover:border-border-hover transition-colors"
+                className={`border rounded-xl overflow-hidden transition-colors ${
+                  event.event === "revert" ||
+                  (event.event === "return" && (event.data as any)?.status === "revert")
+                    ? "border-rose-500/50 bg-rose-500/5"
+                    : "border-border hover:border-border-hover"
+                }`}
               >
                 <button
                   onClick={() => toggleEvent(index)}

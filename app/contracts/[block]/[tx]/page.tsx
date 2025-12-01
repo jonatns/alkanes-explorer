@@ -21,6 +21,8 @@ export default async function ContractPage({ params }: Props) {
   // Fetch contract metadata (ABI)
   const meta: ContractMeta | null = await getMeta(blockStr, txStr);
 
+  console.log(transactions)
+
   return (
     <div className="space-y-8">
       {/* Back */}
@@ -63,13 +65,7 @@ export default async function ContractPage({ params }: Props) {
           </div>
           <div className="bg-surface rounded-xl p-4 border border-border">
             <p className="text-sm text-text-dim mb-1">Status</p>
-            <span
-              className={`badge mt-1 ${
-                contract?.status === "active" ? "badge-success" : "badge-error"
-              }`}
-            >
-              {contract?.status || "active"}
-            </span>
+            <span className="badge mt-1 badge-success">active</span>
           </div>
           <div className="bg-surface rounded-xl p-4 border border-border">
             <p className="text-sm text-text-dim mb-1">Transactions</p>
@@ -173,7 +169,7 @@ export default async function ContractPage({ params }: Props) {
             {transactions.map((t) => (
               <Link
                 key={t.txid}
-                href={`/trace?txid=${t.txid}`}
+                href={`/trace?txid=${t.txid}&vout=${t.vout ?? 3}`}
                 className="block bg-surface rounded-xl p-5 border border-border hover:border-border-hover transition-colors"
               >
                 <div className="flex items-center justify-between gap-4">

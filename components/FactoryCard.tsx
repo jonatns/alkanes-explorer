@@ -31,7 +31,7 @@ export default function FactoryCard({ contract }: FactoryCardProps) {
         setClones(
           data.data.clones.map((c: any) => ({
             id: { block: c.block, tx: c.tx },
-            status: c.status,
+            status: "active",
             name: c.name,
             symbol: c.symbol,
             txCount: c.tx_count,
@@ -100,13 +100,7 @@ export default function FactoryCard({ contract }: FactoryCardProps) {
         </Link>
 
         <div className="flex items-center gap-3 shrink-0">
-          <span
-            className={`badge ${
-              contract.status === "active" ? "badge-success" : "badge-error"
-            }`}
-          >
-            {contract.status}
-          </span>
+          <span className="badge badge-success">active</span>
           
           {hasClones ? (
             <button

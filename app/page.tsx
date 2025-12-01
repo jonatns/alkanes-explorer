@@ -23,7 +23,7 @@ export default async function ContractsPage({ searchParams }: Props) {
 
   const contracts: ContractListItem[] = pageData.contracts.map((c) => ({
     id: { block: c.block, tx: c.tx },
-    status: (c.status as "active" | "error") ?? "active",
+    status: "active",
     name: c.name,
     symbol: c.symbol,
     txCount: c.tx_count,
