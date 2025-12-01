@@ -1,179 +1,86 @@
-interface RpcResponse<T = unknown> {
-  result?: T;
-  error?: { message: string; code?: number };
-  id: string;
-  jsonrpc: string;
+interface IndexerResponse<T> {
+  success: boolean;
+  data?: T;
+  error?: string;
 }
 
-const RPC_URL = process.env.ALKANES_RPC_URL || "http://localhost:18888";
-const RPC_USER = process.env.ALKANES_RPC_USER || "user";
-const RPC_PASSWORD = process.env.ALKANES_RPC_PASSWORD || "password";
+const INDEXER_API_URL =
+  process.env.INDEXER_API_URL || "http://localhost:4001";
 
-async function rpcCall<T>(method: string, params: unknown[] = []): Promise<T> {
-  const auth = Buffer.from(`${RPC_USER}:${RPC_PASSWORD}`).toString("base64");
-
-  const response = await fetch(RPC_URL, {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      Authorization: `Basic ${auth}`,
-    },
-    body: JSON.stringify({
-      jsonrpc: "2.0",
-      id: "explorer",
-      method,
-      params,
-    }),
-    cache: "no-store",
-  });
-
-  const data = (await response.json()) as RpcResponse<T>;
-
-  if (data.error) {
-    throw new Error(data.error.message);
+async function indexerRequest<T>(
+  path: string,
+  init: RequestInit = {}
+): Promise<T> {
+  const headers = new Headers(init.headers as HeadersInit | undefined);
+  if (init.body && !headers.has("Content-Type")) {
+    headers.set("Content-Type", "application/json");
   }
 
-  return data.result as T;
+  const response = await fetch(`${INDEXER_API_URL}${path}`, {
+    cache: "no-store",
+    ...init,
+    headers,
+  });
+
+  if (!response.ok) {
+    throw new Error(`Indexer request failed (${response.status})`);
+  }
+
+  const payload = (await response.json()) as IndexerResponse<T>;
+  if (!payload.success) {
+    throw new Error(payload.error || "Indexer API error");
+  }
+  return payload.data as T;
 }
 
 export async function simulate(
   target: { block: string; tx: string },
   inputs: string[]
 ): Promise<SimulateResult> {
-  return rpcCall("alkanes_simulate", [
-    {
-      alkanes: [],
-      transaction: "0x",
-      block: "0x",
-      height: "20000",
-      txindex: 0,
-      target,
-      inputs,
-      pointer: 0,
-      refundPointer: 0,
-      vout: 0,
-    },
-  ]);
+  return indexerRequest<SimulateResult>("/api/simulate", {
+    method: "POST",
+    body: JSON.stringify({ target, inputs }),
+  });
 }
 
 export async function trace(txid: string, vout: number): Promise<TraceEvent[]> {
-  const bytes = Buffer.from(txid, "hex");
-  const reversed = Buffer.from(bytes).reverse().toString("hex");
-  return rpcCall("alkanes_trace", [{ txid: reversed, vout }]);
-}
+  const params = new URLSearchParams({
+    txid,
+    vout: vout.toString(),
+  });
 
-export async function getBalances(address: string): Promise<BalancesResult> {
-  return rpcCall("alkanes_protorunesbyaddress", [
-    {
-      address,
-      protocolTag: "1",
-    },
-  ]);
-}
-
-export async function getBlockCount(): Promise<number> {
-  return rpcCall("btc_getblockcount", []);
+  const data = await indexerRequest<{ trace: TraceEvent[] }>(
+    `/api/trace?${params.toString()}`
+  );
+  return data.trace;
 }
 
 export async function getMeta(
   block: string,
   tx: string
 ): Promise<ContractMeta | null> {
-  try {
-    const result = await rpcCall<AbiResponse>("alkanes_meta", [
-      {
-        alkanes: [],
-        transaction: "0x",
-        block: "0x",
-        height: "0x",
-        txindex: 0,
-        target: { block, tx },
-        inputs: [],
-        pointer: 0,
-        refundPointer: 0,
-        vout: 0,
-      },
-    ]);
-
-    if (!result || !result.methods) return null;
-
-    // Transform to our format
-    return {
-      name: result.contract,
-      methods: result.methods.map((m) => ({
-        name: m.name,
-        opcode: m.opcode,
-        inputs: m.params?.map((p) => ({ name: p.name, type: p.type })),
-        returns: m.returns,
-      })),
-    };
-  } catch (e) {
-    console.error("getMeta error:", e);
-    return null;
-  }
+  return indexerRequest<ContractMeta | null>(
+    `/api/meta?block=${block}&tx=${tx}`
+  );
 }
 
-interface AbiResponse {
-  contract: string;
-  methods: {
-    name: string;
-    opcode: number;
-    params?: { name: string; type: string }[];
-    returns?: string;
-  }[];
-}
+export async function listContracts(limit = 100): Promise<ContractInfo[]> {
+  const data = await indexerRequest<IndexerContractsResponse>(
+    `/api/contracts?limit=${limit}`
+  );
 
-export interface ContractMeta {
-  name?: string;
-  symbol?: string;
-  methods?: MethodInfo[];
-}
-
-export interface MethodInfo {
-  name: string;
-  opcode: number;
-  inputs?: { name: string; type: string }[];
-  returns?: string;
-}
-
-export async function listContracts(maxToCheck = 100): Promise<ContractInfo[]> {
-  const contracts: ContractInfo[] = [];
-  let consecutiveEmpty = 0;
-  const MAX_EMPTY = 5; // Stop after 5 consecutive empty slots
-
-  for (let tx = 1; tx <= maxToCheck; tx++) {
-    try {
-      const result = await simulate({ block: "2", tx: tx.toString() }, ["0"]);
-
-      const status = result?.status ?? 1;
-      const error = result?.execution?.error ?? "";
-
-      const isBytecodeError =
-        error.includes("end-of-file") ||
-        error.includes("no binary") ||
-        error.includes("bytecode");
-
-      if (!isBytecodeError) {
-        consecutiveEmpty = 0;
-        contracts.push({
-          id: { block: 2, tx },
-          status: status === 0 ? "active" : "error",
-        });
-      } else {
-        consecutiveEmpty++;
-        if (consecutiveEmpty >= MAX_EMPTY) {
-          break;
-        }
-      }
-    } catch {
-      consecutiveEmpty++;
-      if (consecutiveEmpty >= MAX_EMPTY) {
-        break;
-      }
-    }
-  }
-
-  return contracts;
+  return (
+    data.contracts?.map((contract) => ({
+      id: { block: contract.block, tx: contract.tx },
+      status:
+        contract.status === "error" || contract.status === "active"
+          ? contract.status
+          : "active",
+      name: contract.name,
+      symbol: contract.symbol,
+      txCount: contract.tx_count,
+    })) ?? []
+  );
 }
 
 // Types
@@ -193,9 +100,17 @@ export interface TraceEvent {
   data: unknown;
 }
 
-export interface BalancesResult {
-  outpoints: unknown[];
-  balanceSheet: unknown[];
+export interface ContractMeta {
+  name?: string;
+  symbol?: string;
+  methods?: MethodInfo[];
+}
+
+export interface MethodInfo {
+  name: string;
+  opcode: number;
+  inputs?: { name: string; type: string }[];
+  returns?: string;
 }
 
 export interface ContractInfo {
@@ -204,4 +119,16 @@ export interface ContractInfo {
   name?: string;
   symbol?: string;
   txCount?: number;
+}
+
+interface IndexerContractsResponse {
+  contracts: Array<{
+    block: number;
+    tx: number;
+    status: string;
+    name?: string;
+    symbol?: string;
+    tx_count?: number;
+  }>;
+  count: number;
 }

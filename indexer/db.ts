@@ -35,6 +35,9 @@ async function getDb(): Promise<SqlJsDatabase> {
       deployed_at TEXT DEFAULT CURRENT_TIMESTAMP,
       deployer TEXT,
       status TEXT DEFAULT 'active',
+      contract_type TEXT DEFAULT 'unknown',
+      factory_block INTEGER,
+      factory_tx INTEGER,
       PRIMARY KEY (block, tx)
     );
 
@@ -57,6 +60,8 @@ async function getDb(): Promise<SqlJsDatabase> {
 
     CREATE INDEX IF NOT EXISTS idx_tx_contract ON transactions(contract_block, contract_tx);
     CREATE INDEX IF NOT EXISTS idx_tx_height ON transactions(block_height);
+    CREATE INDEX IF NOT EXISTS idx_contract_type ON contracts(contract_type);
+    CREATE INDEX IF NOT EXISTS idx_factory ON contracts(factory_block, factory_tx);
   `);
 
   return sqlite;
@@ -70,8 +75,11 @@ function saveDb() {
   }
 }
 
-// Auto-save every 10 seconds
-setInterval(saveDb, 10000);
+const AUTO_SAVE_INTERVAL = parseInt(
+  process.env.DB_SAVE_INTERVAL || "10000",
+  10
+);
+const autoSaveTimer = setInterval(saveDb, AUTO_SAVE_INTERVAL);
 
 export const db = {
   async upsertContract(contract: {
@@ -81,15 +89,21 @@ export const db = {
     symbol?: string;
     deployer?: string;
     status?: string;
+    contractType?: string;
+    factoryBlock?: number;
+    factoryTx?: number;
   }) {
     const sqlite = await getDb();
     sqlite.run(
-      `INSERT INTO contracts (block, tx, name, symbol, deployer, status)
-       VALUES (?, ?, ?, ?, ?, ?)
+      `INSERT INTO contracts (block, tx, name, symbol, deployer, status, contract_type, factory_block, factory_tx)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT(block, tx) DO UPDATE SET
          name = COALESCE(excluded.name, name),
          symbol = COALESCE(excluded.symbol, symbol),
-         status = COALESCE(excluded.status, status)`,
+         status = COALESCE(excluded.status, status),
+         contract_type = COALESCE(excluded.contract_type, contract_type),
+         factory_block = COALESCE(excluded.factory_block, factory_block),
+         factory_tx = COALESCE(excluded.factory_tx, factory_tx)`,
       [
         contract.block,
         contract.tx,
@@ -97,23 +111,26 @@ export const db = {
         contract.symbol || null,
         contract.deployer || null,
         contract.status || "active",
+        contract.contractType || "unknown",
+        contract.factoryBlock || null,
+        contract.factoryTx || null,
       ]
     );
-    saveDb();
+    // saveDb() is handled by autoSaveTimer
   },
 
   async getContracts(limit = 100, offset = 0) {
     const sqlite = await getDb();
     const result = sqlite.exec(`
-      SELECT c.block, c.tx, c.name, c.symbol, c.status, c.deployed_at,
+      SELECT c.block, c.tx, c.name, c.symbol, c.status, c.deployed_at, c.contract_type, c.factory_block, c.factory_tx,
              (SELECT COUNT(*) FROM transactions t WHERE t.contract_block = c.block AND t.contract_tx = c.tx) as tx_count
       FROM contracts c
       ORDER BY c.block ASC, c.tx ASC
       LIMIT ${limit} OFFSET ${offset}
     `);
-    
+
     if (!result[0]) return [];
-    
+
     return result[0].values.map((row) => ({
       block: row[0] as number,
       tx: row[1] as number,
@@ -121,21 +138,97 @@ export const db = {
       symbol: row[3] as string | null,
       status: row[4] as string,
       deployed_at: row[5] as string,
-      tx_count: row[6] as number,
+      contract_type: row[6] as string,
+      factory_block: row[7] as number | null,
+      factory_tx: row[8] as number | null,
+      tx_count: row[9] as number,
+    }));
+  },
+
+  async getContractsCount(): Promise<number> {
+    const sqlite = await getDb();
+    const result = sqlite.exec("SELECT COUNT(*) FROM contracts");
+    if (!result[0] || !result[0].values[0]) return 0;
+    return (result[0].values[0][0] as number) || 0;
+  },
+
+  async getGroupedContracts(limit = 100, offset = 0) {
+    const sqlite = await getDb();
+    // Get all non-clone contracts (factories and standalone contracts)
+    const result = sqlite.exec(`
+      SELECT c.block, c.tx, c.name, c.symbol, c.status, c.deployed_at, c.contract_type, c.factory_block, c.factory_tx,
+             (SELECT COUNT(*) FROM transactions t WHERE t.contract_block = c.block AND t.contract_tx = c.tx) as tx_count,
+             (SELECT COUNT(*) FROM contracts clones WHERE clones.factory_block = c.block AND clones.factory_tx = c.tx) as clone_count
+      FROM contracts c
+      WHERE c.contract_type != 'clone'
+      ORDER BY c.block ASC, c.tx ASC
+      LIMIT ${limit} OFFSET ${offset}
+    `);
+
+    if (!result[0]) return [];
+
+    return result[0].values.map((row) => ({
+      block: row[0] as number,
+      tx: row[1] as number,
+      name: row[2] as string | null,
+      symbol: row[3] as string | null,
+      status: row[4] as string,
+      deployed_at: row[5] as string,
+      contract_type: row[6] as string,
+      factory_block: row[7] as number | null,
+      factory_tx: row[8] as number | null,
+      tx_count: row[9] as number,
+      clone_count: row[10] as number,
+    }));
+  },
+
+  async getGroupedContractsCount(): Promise<number> {
+    const sqlite = await getDb();
+    const result = sqlite.exec(
+      "SELECT COUNT(*) FROM contracts WHERE contract_type != 'clone'"
+    );
+    if (!result[0] || !result[0].values[0]) return 0;
+    return (result[0].values[0][0] as number) || 0;
+  },
+
+  async getClones(factoryBlock: number, factoryTx: number, limit = 50, offset = 0) {
+    const sqlite = await getDb();
+    const result = sqlite.exec(`
+      SELECT c.block, c.tx, c.name, c.symbol, c.status, c.deployed_at, c.contract_type, c.factory_block, c.factory_tx,
+             (SELECT COUNT(*) FROM transactions t WHERE t.contract_block = c.block AND t.contract_tx = c.tx) as tx_count
+      FROM contracts c
+      WHERE c.factory_block = ${factoryBlock} AND c.factory_tx = ${factoryTx}
+      ORDER BY c.block ASC, c.tx ASC
+      LIMIT ${limit} OFFSET ${offset}
+    `);
+
+    if (!result[0]) return [];
+
+    return result[0].values.map((row) => ({
+      block: row[0] as number,
+      tx: row[1] as number,
+      name: row[2] as string | null,
+      symbol: row[3] as string | null,
+      status: row[4] as string,
+      deployed_at: row[5] as string,
+      contract_type: row[6] as string,
+      factory_block: row[7] as number | null,
+      factory_tx: row[8] as number | null,
+      tx_count: row[9] as number,
     }));
   },
 
   async getContract(block: number, tx: number) {
     const sqlite = await getDb();
     const result = sqlite.exec(`
-      SELECT c.block, c.tx, c.name, c.symbol, c.status, c.deployed_at,
+      SELECT c.block, c.tx, c.name, c.symbol, c.status, c.deployed_at, c.contract_type, c.factory_block, c.factory_tx,
              (SELECT COUNT(*) FROM transactions t WHERE t.contract_block = c.block AND t.contract_tx = c.tx) as tx_count
       FROM contracts c
       WHERE c.block = ${block} AND c.tx = ${tx}
     `);
-    
+
     if (!result[0] || !result[0].values[0]) return null;
-    
+
     const row = result[0].values[0];
     return {
       block: row[0] as number,
@@ -144,7 +237,10 @@ export const db = {
       symbol: row[3] as string | null,
       status: row[4] as string,
       deployed_at: row[5] as string,
-      tx_count: row[6] as number,
+      contract_type: row[6] as string,
+      factory_block: row[7] as number | null,
+      factory_tx: row[8] as number | null,
+      tx_count: row[9] as number,
     };
   },
 
@@ -174,22 +270,27 @@ export const db = {
         tx.data || null,
       ]
     );
-    saveDb();
+    // saveDb() is handled by autoSaveTimer
   },
 
-  async getTransactions(contractBlock?: number, contractTx?: number, limit = 50, offset = 0) {
+  async getTransactions(
+    contractBlock?: number,
+    contractTx?: number,
+    limit = 50,
+    offset = 0
+  ) {
     const sqlite = await getDb();
-    
+
     let query = `SELECT * FROM transactions`;
     if (contractBlock !== undefined && contractTx !== undefined) {
       query += ` WHERE contract_block = ${contractBlock} AND contract_tx = ${contractTx}`;
     }
     query += ` ORDER BY block_height DESC LIMIT ${limit} OFFSET ${offset}`;
-    
+
     const result = sqlite.exec(query);
-    
+
     if (!result[0]) return [];
-    
+
     const columns = result[0].columns;
     return result[0].values.map((row) => {
       const obj: Record<string, unknown> = {};
@@ -202,10 +303,12 @@ export const db = {
 
   async getTransaction(txid: string) {
     const sqlite = await getDb();
-    const result = sqlite.exec(`SELECT * FROM transactions WHERE txid = '${txid}'`);
-    
+    const result = sqlite.exec(
+      `SELECT * FROM transactions WHERE txid = '${txid}'`
+    );
+
     if (!result[0] || !result[0].values[0]) return null;
-    
+
     const columns = result[0].columns;
     const row = result[0].values[0];
     const obj: Record<string, unknown> = {};
@@ -217,8 +320,10 @@ export const db = {
 
   async getLastIndexedHeight(): Promise<number> {
     const sqlite = await getDb();
-    const result = sqlite.exec("SELECT value FROM indexer_state WHERE key = 'last_height'");
-    
+    const result = sqlite.exec(
+      "SELECT value FROM indexer_state WHERE key = 'last_height'"
+    );
+
     if (!result[0] || !result[0].values[0]) return 0;
     return parseInt(result[0].values[0][0] as string) || 0;
   },
@@ -229,7 +334,7 @@ export const db = {
       `INSERT OR REPLACE INTO indexer_state (key, value) VALUES ('last_height', ?)`,
       [height.toString()]
     );
-    saveDb();
+    // saveDb() is handled by autoSaveTimer
   },
 
   async getStats() {
@@ -239,14 +344,15 @@ export const db = {
     const lastHeight = await this.getLastIndexedHeight();
 
     return {
-      contracts: contracts[0]?.values[0]?.[0] as number || 0,
-      transactions: transactions[0]?.values[0]?.[0] as number || 0,
+      contracts: (contracts[0]?.values[0]?.[0] as number) || 0,
+      transactions: (transactions[0]?.values[0]?.[0] as number) || 0,
       lastHeight,
     };
   },
 
   close() {
     saveDb();
+    clearInterval(autoSaveTimer);
     if (sqlite) {
       sqlite.close();
       sqlite = null;

@@ -1,15 +1,15 @@
 "use client";
 
-import { useState, useEffect } from "react";
+import { Suspense, useState, useEffect, useCallback } from "react";
 import { useSearchParams } from "next/navigation";
-import { Search, ChevronDown, ChevronRight } from "lucide-react";
+import { Search, ChevronDown, ChevronRight, Hexagon } from "lucide-react";
 
 interface TraceEvent {
   event: string;
   data: unknown;
 }
 
-export default function TracePage() {
+function TraceContent() {
   const searchParams = useSearchParams();
   const [txid, setTxid] = useState("");
   const [vout, setVout] = useState("3");
@@ -17,6 +17,32 @@ export default function TracePage() {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
   const [expandedEvents, setExpandedEvents] = useState<Set<number>>(new Set());
+
+  const handleTraceWithParams = useCallback(
+    async (txidValue: string, voutValue: string) => {
+      setLoading(true);
+      setError("");
+      setTrace([]);
+
+      try {
+        const res = await fetch(
+          `/api/trace?txid=${txidValue}&vout=${voutValue}`
+        );
+        const data = await res.json();
+
+        if (!data.success) {
+          throw new Error(data.error);
+        }
+
+        setTrace(data.data.trace || []);
+      } catch (e) {
+        setError(e instanceof Error ? e.message : "Unknown error");
+      } finally {
+        setLoading(false);
+      }
+    },
+    []
+  );
 
   // Prefill from URL params
   useEffect(() => {
@@ -30,28 +56,7 @@ export default function TracePage() {
     if (txidParam) {
       handleTraceWithParams(txidParam, voutParam || "3");
     }
-  }, [searchParams]);
-
-  const handleTraceWithParams = async (txidValue: string, voutValue: string) => {
-    setLoading(true);
-    setError("");
-    setTrace([]);
-
-    try {
-      const res = await fetch(`/api/trace?txid=${txidValue}&vout=${voutValue}`);
-      const data = await res.json();
-
-      if (!data.success) {
-        throw new Error(data.error);
-      }
-
-      setTrace(data.data.trace || []);
-    } catch (e) {
-      setError(e instanceof Error ? e.message : "Unknown error");
-    } finally {
-      setLoading(false);
-    }
-  };
+  }, [searchParams, handleTraceWithParams]);
 
   const handleTrace = () => handleTraceWithParams(txid, vout);
 
@@ -68,32 +73,49 @@ export default function TracePage() {
   const getEventColor = (event: string) => {
     switch (event) {
       case "invoke":
-        return "text-blue-400";
+        return "text-sky-400";
       case "return":
-        return "text-green-400";
+        return "text-emerald-400";
       case "call":
-        return "text-purple-400";
+        return "text-violet-400";
       case "staticcall":
-        return "text-cyan-400";
+        return "text-alkane-400";
       case "log":
-        return "text-yellow-400";
+        return "text-amber-400";
       default:
-        return "text-gray-400";
+        return "text-text-dim";
+    }
+  };
+
+  const getEventBg = (event: string) => {
+    switch (event) {
+      case "invoke":
+        return "bg-sky-500/10";
+      case "return":
+        return "bg-emerald-500/10";
+      case "call":
+        return "bg-violet-500/10";
+      case "staticcall":
+        return "bg-alkane-500/10";
+      case "log":
+        return "bg-amber-500/10";
+      default:
+        return "bg-surface-overlay";
     }
   };
 
   return (
-    <div className="space-y-6">
-      <div>
-        <h1 className="text-2xl font-bold">Transaction Trace</h1>
-        <p className="text-gray-500 mt-1">
+    <div className="space-y-8">
+      <div className="card-glow">
+        <h1 className="text-3xl font-bold tracking-tight">Transaction Trace</h1>
+        <p className="text-text-dim mt-2">
           Inspect execution trace of an Alkanes transaction
         </p>
       </div>
 
       {/* Search */}
       <div className="card">
-        <div className="grid grid-cols-1 md:grid-cols-4 gap-4">
+        <div className="grid grid-cols-1 md:grid-cols-4 gap-5">
           <div className="md:col-span-3">
             <label className="block text-sm font-medium mb-2">
               Transaction ID
@@ -121,7 +143,7 @@ export default function TracePage() {
         <button
           onClick={handleTrace}
           disabled={!txid || loading}
-          className="btn mt-4 flex items-center gap-2"
+          className="btn mt-5 flex items-center gap-2"
         >
           <Search className="w-4 h-4" />
           {loading ? "Tracing..." : "Trace"}
@@ -130,35 +152,44 @@ export default function TracePage() {
 
       {/* Results */}
       {error ? (
-        <div className="card text-red-400">{error}</div>
+        <div className="card text-rose-400 bg-rose-500/10 border-rose-500/20">
+          {error}
+        </div>
       ) : trace.length > 0 ? (
         <div className="card">
-          <h3 className="font-semibold mb-4">
-            Execution Trace ({trace.length} events)
+          <h3 className="font-semibold text-lg mb-5">
+            Execution Trace
+            <span className="ml-2 text-text-dim font-normal">
+              ({trace.length} events)
+            </span>
           </h3>
-          <div className="space-y-2">
+          <div className="space-y-3">
             {trace.map((event, index) => (
               <div
                 key={index}
-                className="border border-[#2a2a3a] rounded-lg overflow-hidden"
+                className="border border-border rounded-xl overflow-hidden hover:border-border-hover transition-colors"
               >
                 <button
                   onClick={() => toggleEvent(index)}
-                  className="w-full flex items-center gap-3 p-4 hover:bg-[#1a1a24] transition-colors text-left"
+                  className="w-full flex items-center gap-3 p-4 hover:bg-surface-overlay/50 transition-colors text-left"
                 >
                   {expandedEvents.has(index) ? (
-                    <ChevronDown className="w-4 h-4 text-gray-500" />
+                    <ChevronDown className="w-4 h-4 text-text-dim" />
                   ) : (
-                    <ChevronRight className="w-4 h-4 text-gray-500" />
+                    <ChevronRight className="w-4 h-4 text-text-dim" />
                   )}
-                  <span className={`font-semibold ${getEventColor(event.event)}`}>
+                  <span
+                    className={`px-2.5 py-1 rounded-lg text-xs font-semibold ${getEventColor(
+                      event.event
+                    )} ${getEventBg(event.event)}`}
+                  >
                     {event.event}
                   </span>
-                  <span className="text-xs text-gray-500">#{index}</span>
+                  <span className="text-xs text-text-dim">#{index}</span>
                 </button>
                 {expandedEvents.has(index) && (
-                  <div className="p-4 bg-[#1a1a24] border-t border-[#2a2a3a]">
-                    <pre className="text-xs overflow-x-auto">
+                  <div className="p-4 bg-surface border-t border-border">
+                    <pre className="text-xs overflow-x-auto font-mono text-text-dim">
                       {JSON.stringify(event.data, null, 2)}
                     </pre>
                   </div>
@@ -168,8 +199,32 @@ export default function TracePage() {
           </div>
         </div>
       ) : loading ? (
-        <div className="card text-center py-8 text-gray-500">Tracing...</div>
-      ) : null}
+        <div className="card text-center py-12">
+          <div className="w-8 h-8 border-2 border-alkane-500 border-t-transparent rounded-full animate-spin mx-auto mb-4" />
+          <p className="text-text-dim">Tracing...</p>
+        </div>
+      ) : (
+        <div className="card text-center py-12">
+          <Hexagon className="w-12 h-12 text-text-dim mx-auto mb-4" />
+          <p className="text-text-dim">
+            Enter a transaction ID and click Trace
+          </p>
+        </div>
+      )}
     </div>
+  );
+}
+
+export default function TracePage() {
+  return (
+    <Suspense
+      fallback={
+        <div className="text-center py-12">
+          <div className="w-8 h-8 border-2 border-alkane-500 border-t-transparent rounded-full animate-spin mx-auto" />
+        </div>
+      }
+    >
+      <TraceContent />
+    </Suspense>
   );
 }

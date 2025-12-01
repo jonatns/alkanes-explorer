@@ -1,5 +1,3 @@
-version: "3.8"
-
 services:
   web:
     build:
@@ -12,10 +10,22 @@ services:
       - ALKANES_RPC_USER=${ALKANES_RPC_USER:-user}
       - ALKANES_RPC_PASSWORD=${ALKANES_RPC_PASSWORD:-password}
       - INDEXER_API_URL=http://indexer:4001
+    env_file:
+      - .env
     depends_on:
       - indexer
     networks:
       - alkanes
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "node -e \"fetch('http://localhost:3000/api/health').then(r=>{if(r.ok){process.exit(0)}process.exit(1)}).catch(()=>process.exit(1))\"",
+        ]
+      interval: 30s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
     restart: unless-stopped
 
   indexer:
@@ -24,6 +34,8 @@ services:
       dockerfile: Dockerfile.indexer
     ports:
       - "${INDEXER_PORT:-4001}:4001"
+    env_file:
+      - .env
     environment:
       - ALKANES_RPC_URL=${ALKANES_RPC_URL:-http://rockshrew:18888}
       - ALKANES_RPC_USER=${ALKANES_RPC_USER:-user}
@@ -35,6 +47,16 @@ services:
       - indexer_data:/data
     networks:
       - alkanes
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "node -e \"fetch('http://localhost:4001/health').then(r=>{if(r.ok){process.exit(0)}process.exit(1)}).catch(()=>process.exit(1))\"",
+        ]
+      interval: 30s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
     restart: unless-stopped
 
 volumes:

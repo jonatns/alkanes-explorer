@@ -9,7 +9,11 @@ export interface ContractRecord {
   deployed_at?: string;
   deployer?: string;
   status: string;
+  contract_type?: string;
+  factory_block?: number | null;
+  factory_tx?: number | null;
   tx_count?: number;
+  clone_count?: number;
 }
 
 export interface TransactionRecord {
@@ -37,14 +41,43 @@ async function fetchIndexer<T>(path: string): Promise<T | null> {
   }
 }
 
+export interface ContractsPage {
+  contracts: ContractRecord[];
+  count: number;
+  total: number;
+}
+
 export async function getContracts(
   limit = 100,
   offset = 0
 ): Promise<ContractRecord[]> {
-  const data = await fetchIndexer<{ contracts: ContractRecord[] }>(
+  const data = await fetchIndexer<ContractsPage>(
     `/api/contracts?limit=${limit}&offset=${offset}`
   );
   return data?.contracts || [];
+}
+
+export async function getContractsPage(
+  limit = 100,
+  offset = 0,
+  grouped = true
+): Promise<ContractsPage> {
+  const data = await fetchIndexer<ContractsPage>(
+    `/api/contracts?limit=${limit}&offset=${offset}&grouped=${grouped}`
+  );
+  return data ?? { contracts: [], count: 0, total: 0 };
+}
+
+export async function getClones(
+  factoryBlock: number,
+  factoryTx: number,
+  limit = 50,
+  offset = 0
+): Promise<ContractRecord[]> {
+  const data = await fetchIndexer<{ clones: ContractRecord[] }>(
+    `/api/contracts/${factoryBlock}/${factoryTx}/clones?limit=${limit}&offset=${offset}`
+  );
+  return data?.clones || [];
 }
 
 export async function getContract(
